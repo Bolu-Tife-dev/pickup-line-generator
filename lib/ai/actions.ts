@@ -333,8 +333,10 @@ async function withBudget<T>(
 }
 
 // Route to the right pipeline based on the presence of chat screenshots.
-// Fallbacks run ONLY on failure. Image mode: Gemini -> Groq vision (cross-provider),
-// 2 attempts max. Hard outer budget + AbortSignal ensures we always return before Vercel kills the function.
+// Image mode races Gemini + Groq vision in parallel (first valid result wins) so
+// a slow/bad-shaped response from one provider doesn't burn the time budget.
+// Text mode stays sequential (Groq primary is fast). Hard outer budget + AbortSignal
+// ensure we always return before Vercel kills the function.
 async function generatePickupLinesWithFallback(
   params: GenerationParams,
 ): Promise<GenerationResult> {
@@ -342,17 +344,37 @@ async function generatePickupLinesWithFallback(
   const inImageMode = frames.length > 0;
 
   return withBudget(45000, async (signal) => {
-    try {
-      const result = inImageMode
-        ? await analyzeChatAndGenerate(
-            frames,
-            params.initialFormState.crushDescription,
-            signal,
-          )
-        : await generatePickupLines(params.initialFormState, signal);
-      if (result.lines.length > 0) {
-        return result;
+    if (inImageMode) {
+      const note = params.initialFormState.crushDescription;
+      // Race both providers; ignore individual failures unless both fail.
+      const attempts: Promise<GenerationResult>[] = [
+        analyzeChatAndGenerate(frames, note, signal).then((r) => {
+          if (r.lines.length > 0) return r;
+          throw new Error("Empty result");
+        }),
+        groqVisionFallback(frames, note, signal).then((r) => {
+          if (r.lines.length > 0) return r;
+          throw new Error("Empty result");
+        }),
+      ];
+      try {
+        return await Promise.any(attempts);
+      } catch (err) {
+        // All attempts failed — throw the most informative message.
+        if (err instanceof AggregateError) {
+          const msgs = err.errors
+            .map((e) => (e instanceof Error ? e.message : String(e)))
+            .filter(Boolean);
+          console.log("All image attempts failed:", msgs.join(" | "));
+          throw new Error(msgs[0] || "No pickup lines were generated");
+        }
+        throw err;
       }
+    }
+
+    try {
+      const result = await generatePickupLines(params.initialFormState, signal);
+      if (result.lines.length > 0) return result;
     } catch (error) {
       console.log(
         "Main function failed, trying fallback:",
@@ -360,13 +382,10 @@ async function generatePickupLinesWithFallback(
       );
     }
 
-    const fallbackResult = inImageMode
-      ? await groqVisionFallback(
-          frames,
-          params.initialFormState.crushDescription,
-          signal,
-        )
-      : await fallbackGeneratePickupLines(params.initialFormState, signal);
+    const fallbackResult = await fallbackGeneratePickupLines(
+      params.initialFormState,
+      signal,
+    );
     if (fallbackResult.lines && fallbackResult.lines.length > 0) {
       return fallbackResult;
     }
