@@ -14,12 +14,13 @@ import {
 
 // Google Gemini (free tier via AI Studio) — OpenAI-compatible endpoint,
 // used for BOTH vision (chat screenshot analysis) and text fallback.
-// timeout/maxRetries keep primary + fallback(s) inside the 60s Vercel cap:
-// image mode can try up to 3 attempts sequentially (15s * 3 = 45s).
+// timeout/maxRetries keep primary + fallback inside the 60s Vercel cap:
+// image mode does 2 attempts max (12s * 2 = 24s) to stay well under the limit
+// on slow mobile/Vercel cold starts.
 const gemini = new OpenAI({
   baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
   apiKey: process.env.GEMINI_API_KEY!,
-  timeout: 15000,
+  timeout: 12000,
   maxRetries: 0,
 });
 
@@ -28,7 +29,7 @@ const gemini = new OpenAI({
 const groq = new OpenAI({
   baseURL: "https://api.groq.com/openai/v1",
   apiKey: process.env.GROQ_API_KEY!,
-  timeout: 15000,
+  timeout: 12000,
   maxRetries: 0,
 });
 
@@ -312,31 +313,14 @@ async function generatePickupLinesWithFallback(
     );
   }
 
-  // First fallback: cross-provider for images (Gemini outage -> Groq vision),
-  // same-provider Gemini fallback for text.
-  try {
-    const fallbackResult = inImageMode
-      ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
-      : await fallbackGeneratePickupLines(params.initialFormState);
-    if (fallbackResult.lines.length > 0) {
-      return fallbackResult;
-    }
-  } catch (error) {
-    console.log(
-      "Fallback failed:",
-      error instanceof Error ? error.message : error,
-    );
-    if (!inImageMode) throw error;
-  }
-
-  // Last resort: image mode only — try Gemini's raw-JSON fallback.
-  if (inImageMode) {
-    console.log("Trying Gemini raw fallback last resort");
-    const lastResult = await fallbackAnalyzeChat(
-      frames,
-      params.initialFormState.crushDescription,
-    );
-    if (lastResult.lines.length > 0) return lastResult;
+  // Fallback: cross-provider for images (Gemini outage/malformed -> Groq vision),
+  // Gemini fallback for text. Kept to 2 attempts total to stay well under
+  // Vercel's 60s cap on slow mobile connections.
+  const fallbackResult = inImageMode
+    ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
+    : await fallbackGeneratePickupLines(params.initialFormState);
+  if (fallbackResult.lines && fallbackResult.lines.length > 0) {
+    return fallbackResult;
   }
 
   throw new Error("No pickup lines were generated");
