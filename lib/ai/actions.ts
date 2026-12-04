@@ -411,6 +411,10 @@ export async function generateOutput(
   }
 
   try {
+    const frames = parseChatFrames(validatedInputs.data.chatFrames);
+    console.log(
+      `[generate] mode=${frames.length > 0 ? "image" : "text"} frames=${frames.length}`,
+    );
     const result = await generatePickupLinesWithFallback({
       initialFormState: validatedInputs.data,
     });
