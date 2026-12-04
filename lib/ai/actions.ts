@@ -14,22 +14,27 @@ import {
 
 // Google Gemini (free tier via AI Studio) — OpenAI-compatible endpoint,
 // used for BOTH vision (chat screenshot analysis) and text fallback.
-// timeout/maxRetries keep primary + fallback inside the 60s Vercel cap:
-// the OpenAI SDK's default 2 retries would otherwise blow past it.
+// timeout/maxRetries keep primary + fallback(s) inside the 60s Vercel cap:
+// image mode can try up to 3 providers sequentially (18s * 3 = 54s).
 const gemini = new OpenAI({
   baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
   apiKey: process.env.GEMINI_API_KEY!,
-  timeout: 25000,
+  timeout: 18000,
   maxRetries: 0,
 });
 
-// Groq (free tier) — fast text-only fallback when no images are attached
+// Groq (free tier) — fast text-only primary; also a last-resort vision
+// fallback when Gemini is down/slow (keeps image mode cross-provider).
 const groq = new OpenAI({
   baseURL: "https://api.groq.com/openai/v1",
   apiKey: process.env.GROQ_API_KEY!,
-  timeout: 25000,
+  timeout: 18000,
   maxRetries: 0,
 });
+
+// Groq vision model for the image-mode last resort. If this model is ever
+// renamed/deprecated, the call fails harmlessly and the user gets a clear error.
+const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 
 function parseChatFrames(chatFrames?: string): string[] {
   if (!chatFrames) return [];
@@ -193,6 +198,25 @@ async function fallbackAnalyzeChat(
   }
 }
 
+// IMAGE MODE — last-resort cross-provider fallback (Groq vision).
+// Used only when both Gemini vision attempts fail (timeout/503/quota) so a
+// Gemini hiccup doesn't take down the core screenshot feature.
+async function groqVisionFallback(
+  frames: string[],
+  note?: string,
+): Promise<GenerationResult> {
+  const response = await groq.chat.completions.create({
+    model: GROQ_VISION_MODEL,
+    // eslint-disable-next-line
+    messages: buildVisionMessages(frames, note) as any,
+    response_format: { type: "json_object" },
+    max_tokens: 2000,
+    temperature: 1,
+  });
+  const parsed = JSON.parse(response.choices[0].message.content!);
+  return { lines: normalizePickupLines(parsed), vibe: extractVibe(parsed) };
+}
+
 // TEXT MODE — no screenshot, optional note only (primary: Groq, free + fast)
 async function generatePickupLines(
   formData: FormInputProps,
@@ -262,9 +286,9 @@ async function fallbackGeneratePickupLines(
 }
 
 // Route to the right pipeline based on the presence of chat screenshots.
-// The fallback runs ONLY if the primary fails — launching it eagerly (as
-// before) wasted an API call on every success and logged unhandled
-// rejections when the eager fallback rejected first.
+// Fallbacks run ONLY on failure — launching eagerly wasted calls and caused
+// unhandled rejections. Image mode gets a cross-provider last resort (Groq
+// vision) so a Gemini outage/timeout doesn't kill the core feature.
 async function generatePickupLinesWithFallback(
   params: GenerationParams,
 ): Promise<GenerationResult> {
@@ -288,15 +312,32 @@ async function generatePickupLinesWithFallback(
     );
   }
 
-  const fallbackResult = inImageMode
-    ? await fallbackAnalyzeChat(frames, params.initialFormState.crushDescription)
-    : await fallbackGeneratePickupLines(params.initialFormState);
-
-  if (!fallbackResult.lines || fallbackResult.lines.length === 0) {
-    throw new Error("No pickup lines were generated");
+  try {
+    const fallbackResult = inImageMode
+      ? await fallbackAnalyzeChat(frames, params.initialFormState.crushDescription)
+      : await fallbackGeneratePickupLines(params.initialFormState);
+    if (fallbackResult.lines.length > 0) {
+      return fallbackResult;
+    }
+  } catch (error) {
+    console.log(
+      "Fallback failed:",
+      error instanceof Error ? error.message : error,
+    );
+    if (!inImageMode) throw error;
   }
 
-  return fallbackResult;
+  // Last resort: image mode only — try Groq vision when both Gemini attempts fail.
+  if (inImageMode) {
+    console.log("Trying Groq vision last resort");
+    const groqResult = await groqVisionFallback(
+      frames,
+      params.initialFormState.crushDescription,
+    );
+    if (groqResult.lines.length > 0) return groqResult;
+  }
+
+  throw new Error("No pickup lines were generated");
 }
 
 // Handle Generation Requests
