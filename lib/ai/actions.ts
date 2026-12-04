@@ -15,20 +15,20 @@ import {
 // Google Gemini (free tier via AI Studio) — OpenAI-compatible endpoint,
 // used for BOTH vision (chat screenshot analysis) and text fallback.
 // timeout/maxRetries keep primary + fallback(s) inside the 60s Vercel cap:
-// image mode can try up to 3 providers sequentially (18s * 3 = 54s).
+// image mode can try up to 3 attempts sequentially (15s * 3 = 45s).
 const gemini = new OpenAI({
   baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
   apiKey: process.env.GEMINI_API_KEY!,
-  timeout: 18000,
+  timeout: 15000,
   maxRetries: 0,
 });
 
-// Groq (free tier) — fast text-only primary; also a last-resort vision
-// fallback when Gemini is down/slow (keeps image mode cross-provider).
+// Groq (free tier) — fast text-only primary; also a cross-provider vision
+// fallback when Gemini is down/slow.
 const groq = new OpenAI({
   baseURL: "https://api.groq.com/openai/v1",
   apiKey: process.env.GROQ_API_KEY!,
-  timeout: 18000,
+  timeout: 15000,
   maxRetries: 0,
 });
 
@@ -312,9 +312,11 @@ async function generatePickupLinesWithFallback(
     );
   }
 
+  // First fallback: cross-provider for images (Gemini outage -> Groq vision),
+  // same-provider Gemini fallback for text.
   try {
     const fallbackResult = inImageMode
-      ? await fallbackAnalyzeChat(frames, params.initialFormState.crushDescription)
+      ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
       : await fallbackGeneratePickupLines(params.initialFormState);
     if (fallbackResult.lines.length > 0) {
       return fallbackResult;
@@ -327,14 +329,14 @@ async function generatePickupLinesWithFallback(
     if (!inImageMode) throw error;
   }
 
-  // Last resort: image mode only — try Groq vision when both Gemini attempts fail.
+  // Last resort: image mode only — try Gemini's raw-JSON fallback.
   if (inImageMode) {
-    console.log("Trying Groq vision last resort");
-    const groqResult = await groqVisionFallback(
+    console.log("Trying Gemini raw fallback last resort");
+    const lastResult = await fallbackAnalyzeChat(
       frames,
       params.initialFormState.crushDescription,
     );
-    if (groqResult.lines.length > 0) return groqResult;
+    if (lastResult.lines.length > 0) return lastResult;
   }
 
   throw new Error("No pickup lines were generated");

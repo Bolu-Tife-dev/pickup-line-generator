@@ -226,8 +226,8 @@ function ChatUploadForm({
           disabled={extracting}
           pendingHint={
             frames.length > 0
-              ? "Reading your chat… this can take up to ~30s"
-              : "Writing your lines… up to ~15s"
+              ? "Reading your chat… usually ~15s, up to ~45s"
+              : "Writing your lines… usually a few seconds"
           }
         />
       </div>
