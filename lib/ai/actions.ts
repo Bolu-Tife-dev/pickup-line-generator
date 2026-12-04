@@ -286,44 +286,59 @@ async function fallbackGeneratePickupLines(
   }
 }
 
+async function withBudget<T>(ms: number, task: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Generation timed out — please try again")),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Route to the right pipeline based on the presence of chat screenshots.
-// Fallbacks run ONLY on failure — launching eagerly wasted calls and caused
-// unhandled rejections. Image mode gets a cross-provider last resort (Groq
-// vision) so a Gemini outage/timeout doesn't kill the core feature.
+// Fallbacks run ONLY on failure. Image mode: Gemini -> Groq vision (cross-provider),
+// 2 attempts max. Hard outer budget ensures we always return before Vercel kills the function.
 async function generatePickupLinesWithFallback(
   params: GenerationParams,
 ): Promise<GenerationResult> {
   const frames = parseChatFrames(params.initialFormState.chatFrames);
   const inImageMode = frames.length > 0;
 
-  try {
-    const result = inImageMode
-      ? await analyzeChatAndGenerate(
-          frames,
-          params.initialFormState.crushDescription,
-        )
-      : await generatePickupLines(params.initialFormState);
-    if (result.lines.length > 0) {
-      return result;
+  return withBudget(45000, (async () => {
+    try {
+      const result = inImageMode
+        ? await analyzeChatAndGenerate(
+            frames,
+            params.initialFormState.crushDescription,
+          )
+        : await generatePickupLines(params.initialFormState);
+      if (result.lines.length > 0) {
+        return result;
+      }
+    } catch (error) {
+      console.log(
+        "Main function failed, trying fallback:",
+        error instanceof Error ? error.message : error,
+      );
     }
-  } catch (error) {
-    console.log(
-      "Main function failed, trying fallback:",
-      error instanceof Error ? error.message : error,
-    );
-  }
 
-  // Fallback: cross-provider for images (Gemini outage/malformed -> Groq vision),
-  // Gemini fallback for text. Kept to 2 attempts total to stay well under
-  // Vercel's 60s cap on slow mobile connections.
-  const fallbackResult = inImageMode
-    ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
-    : await fallbackGeneratePickupLines(params.initialFormState);
-  if (fallbackResult.lines && fallbackResult.lines.length > 0) {
-    return fallbackResult;
-  }
+    const fallbackResult = inImageMode
+      ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
+      : await fallbackGeneratePickupLines(params.initialFormState);
+    if (fallbackResult.lines && fallbackResult.lines.length > 0) {
+      return fallbackResult;
+    }
 
-  throw new Error("No pickup lines were generated");
+    throw new Error("No pickup lines were generated");
+  })());
 }
 
 // Handle Generation Requests
