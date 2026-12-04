@@ -147,17 +147,21 @@ function extractVibe(data: unknown): ChatVibe | undefined {
 // so ask for JSON directly and validate with the schema ourselves.
 async function analyzeChatAndGenerate(
   frames: string[],
-  note?: string,
+  note: string | undefined,
+  signal?: AbortSignal,
 ): Promise<GenerationResult> {
-  const response = await gemini.chat.completions.create({
-    model: "gemini-3.1-flash-lite",
-    // The OpenAI v4 types are stricter than Gemini's OpenAI-compatible API
-    // eslint-disable-next-line
-    messages: buildVisionMessages(frames, note) as any,
-    response_format: { type: "json_object" },
-    max_tokens: 2000,
-    temperature: 1,
-  });
+  const response = await gemini.chat.completions.create(
+    {
+      model: "gemini-3.1-flash-lite",
+      // The OpenAI v4 types are stricter than Gemini's OpenAI-compatible API
+      // eslint-disable-next-line
+      messages: buildVisionMessages(frames, note) as any,
+      response_format: { type: "json_object" },
+      max_tokens: 2000,
+      temperature: 1,
+    },
+    { signal },
+  );
   const parsed = JSON.parse(response.choices[0].message.content!);
   return { lines: normalizePickupLines(parsed), vibe: extractVibe(parsed) };
 }
@@ -165,7 +169,8 @@ async function analyzeChatAndGenerate(
 // IMAGE MODE — raw fallback (manual JSON parse + validation)
 async function fallbackAnalyzeChat(
   frames: string[],
-  note?: string,
+  note: string | undefined,
+  signal?: AbortSignal,
 ): Promise<GenerationResult> {
   const messages = [
     {
@@ -179,16 +184,19 @@ async function fallbackAnalyzeChat(
     },
     ...buildVisionMessages(frames, note).slice(1),
   ];
-  const response = await gemini.chat.completions.create({
-    model: "gemini-3.1-flash-lite",
-    // The OpenAI v4 types are stricter than Gemini's OpenAI-compatible API
-    // eslint-disable-next-line
-    messages: messages as any,
-    response_format: { type: "json_object" },
-    max_tokens: 2000,
-    temperature: 1.2,
-    top_p: 1,
-  });
+  const response = await gemini.chat.completions.create(
+    {
+      model: "gemini-3.1-flash-lite",
+      // The OpenAI v4 types are stricter than Gemini's OpenAI-compatible API
+      // eslint-disable-next-line
+      messages: messages as any,
+      response_format: { type: "json_object" },
+      max_tokens: 2000,
+      temperature: 1.2,
+      top_p: 1,
+    },
+    { signal },
+  );
   try {
     const parsedJson = JSON.parse(response.choices[0].message.content!);
     return { lines: normalizePickupLines(parsedJson), vibe: extractVibe(parsedJson) };
@@ -204,16 +212,20 @@ async function fallbackAnalyzeChat(
 // Gemini hiccup doesn't take down the core screenshot feature.
 async function groqVisionFallback(
   frames: string[],
-  note?: string,
+  note: string | undefined,
+  signal?: AbortSignal,
 ): Promise<GenerationResult> {
-  const response = await groq.chat.completions.create({
-    model: GROQ_VISION_MODEL,
-    // eslint-disable-next-line
-    messages: buildVisionMessages(frames, note) as any,
-    response_format: { type: "json_object" },
-    max_tokens: 2000,
-    temperature: 1,
-  });
+  const response = await groq.chat.completions.create(
+    {
+      model: GROQ_VISION_MODEL,
+      // eslint-disable-next-line
+      messages: buildVisionMessages(frames, note) as any,
+      response_format: { type: "json_object" },
+      max_tokens: 2000,
+      temperature: 1,
+    },
+    { signal },
+  );
   const parsed = JSON.parse(response.choices[0].message.content!);
   return { lines: normalizePickupLines(parsed), vibe: extractVibe(parsed) };
 }
@@ -221,23 +233,27 @@ async function groqVisionFallback(
 // TEXT MODE — no screenshot, optional note only (primary: Groq, free + fast)
 async function generatePickupLines(
   formData: FormInputProps,
+  signal?: AbortSignal,
 ): Promise<GenerationResult> {
   const note = formData.crushDescription?.trim() || "";
-  const direct = await groq.chat.completions.create({
-    model: "openai/gpt-oss-120b",
-    messages: [
-      { role: "system", content: promptInstructions },
-      {
-        role: "user",
-        content: `Description of my crush: ${note}\nStyle of pickup lines: ${
-          formData.style || "natural to the context"
-        }`,
-      },
-    ],
-    response_format: { type: "json_object" },
-    max_tokens: 4000,
-    temperature: 1,
-  });
+  const direct = await groq.chat.completions.create(
+    {
+      model: "openai/gpt-oss-120b",
+      messages: [
+        { role: "system", content: promptInstructions },
+        {
+          role: "user",
+          content: `Description of my crush: ${note}\nStyle of pickup lines: ${
+            formData.style || "natural to the context"
+          }`,
+        },
+      ],
+      response_format: { type: "json_object" },
+      max_tokens: 4000,
+      temperature: 1,
+    },
+    { signal },
+  );
   return {
     lines: normalizePickupLines(JSON.parse(direct.choices[0].message.content!)),
   };
@@ -246,36 +262,40 @@ async function generatePickupLines(
 // TEXT MODE — Gemini fallback (raw JSON mode, parsed + validated manually)
 async function fallbackGeneratePickupLines(
   formData: FormInputProps,
+  signal?: AbortSignal,
 ): Promise<GenerationResult> {
   const note = formData.crushDescription?.trim() || "";
-  const response = await gemini.chat.completions.create({
-    model: "gemini-3.1-flash-lite",
-    messages: [
-      {
-        role: "system",
-        content:
-          "\n" +
-          "          Given a user prompt, you will return fully valid JSON based on the following description.\n" +
-          "          You will return no other prose. You will take into account any descriptions or required parameters within the schema\n" +
-          "          and return a valid and fully escaped JSON object that matches the schema and those instructions.\n" +
-          "\n" +
-          "          description: \n" +
-          "        ",
-      },
-      { role: "system", content: experimentPrompt },
-      {
-        role: "user",
-        content: `Description of my crush: ${note}\nStyle of pickup lines: ${
-          formData.style || "natural to the context"
-        }`,
-      },
-    ],
-    response_format: { type: "json_object" },
-    max_tokens: 2000,
-    temperature: 1.5,
-    // NOTE: no frequency_penalty/top_p — Gemini's OpenAI-compatible endpoint
-    // rejects them with HTTP 400 (leftovers from the old Together AI days).
-  });
+  const response = await gemini.chat.completions.create(
+    {
+      model: "gemini-3.1-flash-lite",
+      messages: [
+        {
+          role: "system",
+          content:
+            "\n" +
+            "          Given a user prompt, you will return fully valid JSON based on the following description.\n" +
+            "          You will return no other prose. You will take into account any descriptions or required parameters within the schema\n" +
+            "          and return a valid and fully escaped JSON object that matches the schema and those instructions.\n" +
+            "\n" +
+            "          description: \n" +
+            "        ",
+        },
+        { role: "system", content: experimentPrompt },
+        {
+          role: "user",
+          content: `Description of my crush: ${note}\nStyle of pickup lines: ${
+            formData.style || "natural to the context"
+          }`,
+        },
+      ],
+      response_format: { type: "json_object" },
+      max_tokens: 2000,
+      temperature: 1.5,
+      // NOTE: no frequency_penalty/top_p — Gemini's OpenAI-compatible endpoint
+      // rejects them with HTTP 400 (leftovers from the old Together AI days).
+    },
+    { signal },
+  );
   try {
     const parsedJson = JSON.parse(response.choices[0].message.content!);
     return { lines: normalizePickupLines(parsedJson) };
@@ -286,40 +306,50 @@ async function fallbackGeneratePickupLines(
   }
 }
 
-async function withBudget<T>(ms: number, task: Promise<T>): Promise<T> {
+async function withBudget<T>(
+  ms: number,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const task = fn(controller.signal);
+  // If the budget wins the race, the task may reject later when the signal
+  // aborts in-flight requests — swallow that to avoid an unhandled rejection.
+  task.catch(() => {});
   try {
     return await Promise.race([
       task,
       new Promise<T>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("Generation timed out — please try again")),
-          ms,
-        );
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("Generation timed out — please try again"));
+        }, ms);
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    controller.abort(); // abort any dangling request if we resolved early
   }
 }
 
 // Route to the right pipeline based on the presence of chat screenshots.
 // Fallbacks run ONLY on failure. Image mode: Gemini -> Groq vision (cross-provider),
-// 2 attempts max. Hard outer budget ensures we always return before Vercel kills the function.
+// 2 attempts max. Hard outer budget + AbortSignal ensures we always return before Vercel kills the function.
 async function generatePickupLinesWithFallback(
   params: GenerationParams,
 ): Promise<GenerationResult> {
   const frames = parseChatFrames(params.initialFormState.chatFrames);
   const inImageMode = frames.length > 0;
 
-  return withBudget(45000, (async () => {
+  return withBudget(45000, async (signal) => {
     try {
       const result = inImageMode
         ? await analyzeChatAndGenerate(
             frames,
             params.initialFormState.crushDescription,
+            signal,
           )
-        : await generatePickupLines(params.initialFormState);
+        : await generatePickupLines(params.initialFormState, signal);
       if (result.lines.length > 0) {
         return result;
       }
@@ -331,14 +361,18 @@ async function generatePickupLinesWithFallback(
     }
 
     const fallbackResult = inImageMode
-      ? await groqVisionFallback(frames, params.initialFormState.crushDescription)
-      : await fallbackGeneratePickupLines(params.initialFormState);
+      ? await groqVisionFallback(
+          frames,
+          params.initialFormState.crushDescription,
+          signal,
+        )
+      : await fallbackGeneratePickupLines(params.initialFormState, signal);
     if (fallbackResult.lines && fallbackResult.lines.length > 0) {
       return fallbackResult;
     }
 
     throw new Error("No pickup lines were generated");
-  })());
+  });
 }
 
 // Handle Generation Requests
