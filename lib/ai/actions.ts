@@ -145,24 +145,52 @@ function extractVibe(data: unknown): ChatVibe | undefined {
 // Plain JSON mode: Gemini's OpenAI-compatible endpoint rejects the
 // json_object+schema combo that Instructor's JSON_SCHEMA mode sends (HTTP 400),
 // so ask for JSON directly and validate with the schema ourselves.
+async function chatJSON(
+  baseURL: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const perRequest = AbortSignal.timeout(12000);
+  const s = signal ? AbortSignal.any([signal, perRequest]) : perRequest;
+  const res = await fetch(`${baseURL.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal: s,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${text.slice(0, 200)}`.trim());
+  }
+  const json = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content) throw new Error("Empty model response");
+  return JSON.parse(content);
+}
+
 async function analyzeChatAndGenerate(
   frames: string[],
   note: string | undefined,
   signal?: AbortSignal,
 ): Promise<GenerationResult> {
-  const response = await gemini.chat.completions.create(
+  const parsed = await chatJSON(
+    "https://generativelanguage.googleapis.com/v1beta/openai/",
+    process.env.GEMINI_API_KEY!,
     {
       model: "gemini-3.1-flash-lite",
-      // The OpenAI v4 types are stricter than Gemini's OpenAI-compatible API
-      // eslint-disable-next-line
-      messages: buildVisionMessages(frames, note) as any,
+      messages: buildVisionMessages(frames, note),
       response_format: { type: "json_object" },
       max_tokens: 2000,
       temperature: 1,
     },
-    { signal },
+    signal,
   );
-  const parsed = JSON.parse(response.choices[0].message.content!);
   return { lines: normalizePickupLines(parsed), vibe: extractVibe(parsed) };
 }
 
@@ -215,18 +243,18 @@ async function groqVisionFallback(
   note: string | undefined,
   signal?: AbortSignal,
 ): Promise<GenerationResult> {
-  const response = await groq.chat.completions.create(
+  const parsed = await chatJSON(
+    "https://api.groq.com/openai/v1",
+    process.env.GROQ_API_KEY!,
     {
       model: GROQ_VISION_MODEL,
-      // eslint-disable-next-line
-      messages: buildVisionMessages(frames, note) as any,
+      messages: buildVisionMessages(frames, note),
       response_format: { type: "json_object" },
       max_tokens: 2000,
       temperature: 1,
     },
-    { signal },
+    signal,
   );
-  const parsed = JSON.parse(response.choices[0].message.content!);
   return { lines: normalizePickupLines(parsed), vibe: extractVibe(parsed) };
 }
 
